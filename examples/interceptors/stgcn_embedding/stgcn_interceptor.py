@@ -62,6 +62,7 @@ from pose_coco12 import (
     normalize_skeleton, align_orientation_first_frame,
 )
 from arkit_parser import parse_payload, PAYLOAD_SIZE
+from mediapipe_pose import parse_mediapipe_coco12, is_mediapipe_format, MP_PAYLOAD_SIZE
 
 # ── Constants ──────────────────────────────────────────────────────────
 
@@ -96,18 +97,29 @@ class STGCNProcessor:
               file=sys.stderr)
 
     def _extract_coco12(self, raw_payload: bytes) -> Optional[np.ndarray]:
-        """Parse ARKit payload → COCO12 (12,3) joint positions."""
-        bf = parse_payload(raw_payload)
-        if bf is None:
-            return None
+        """Parse payload → COCO12 (12,3) joint positions.
 
-        out = np.zeros((12, 3), dtype=np.float32)
-        for ci, cn in enumerate(COCO12_NAMES):
-            an = ARKIT_TO_COCO12[cn]
-            j = bf.get(an)
-            if j is not None:
-                out[ci] = j.position
-        return out
+        Auto-detects format:
+          - 2652B → ARKit (91 joints, 3D + quaternion)
+          - 146B  → MediaPipe COCO12 (12 joints, xyz float32 LE)
+        """
+        # ARKit format
+        if len(raw_payload) >= PAYLOAD_SIZE:
+            bf = parse_payload(raw_payload)
+            if bf is not None:
+                out = np.zeros((12, 3), dtype=np.float32)
+                for ci, cn in enumerate(COCO12_NAMES):
+                    an = ARKIT_TO_COCO12[cn]
+                    j = bf.get(an)
+                    if j is not None:
+                        out[ci] = j.position
+                return out
+
+        # MediaPipe COCO12 format
+        if is_mediapipe_format(raw_payload):
+            return parse_mediapipe_coco12(raw_payload)
+
+        return None
 
     def process(self, wire: bytes):
         """Process one wire-format packet. Returns wire bytes or None (drop)."""
@@ -118,12 +130,16 @@ class STGCNProcessor:
         payload = wire[HEADER_LEN:]
         room = hdr["room_id"]
 
-        # Only process RawMotion packets (ARKit body data)
-        if hdr["pkt_type"] != PKT_RAW_MOTION or len(payload) < PAYLOAD_SIZE:
+        # Only process RawMotion packets
+        if hdr["pkt_type"] != PKT_RAW_MOTION:
             return wire  # pass through
 
+        # Accept both ARKit (2652B) and MediaPipe COCO12 (146B)
+        if len(payload) < MP_PAYLOAD_SIZE:
+            return wire  # too short for any known format
+
         # ── Extract COCO12 joints ──────────────────────────────────
-        coco12 = self._extract_coco12(payload[:PAYLOAD_SIZE])
+        coco12 = self._extract_coco12(payload)
         if coco12 is None:
             return wire  # parse failed, pass through unchanged
 
