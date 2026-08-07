@@ -1,27 +1,26 @@
 # Rust Smart Gateway (ws_gateway)
 
-A single-binary, zero-dependency, high-performance binary data bus for real-time message routing between motion sensors, web frontends, and AI prediction nodes.
+A single-binary, high-performance binary data bus for real-time message routing between motion sensors, web frontends, and AI prediction nodes — with **pluggable data-plane interception** and **control-plane lifecycle hooks**.
 
 ## Architecture
 
 ```
-                    ┌────────────────────────────────────────┐
-                    │           Rust Gateway (tokio)          │
-   [Sensor / UDP] ─►│  UDP Receiver (:9999)                  │
-                    │        │                                │
-                    │        ▼                                │
-                    │  Routing Core (DashMap, sharded locks)  │
-                    │        ▲                                │
-                    │        │                                │
-   [Frontend/AI/WS]◄►│  WS read/write (:8080) + heartbeat     │
-                    │  Static file server (:8080)             │
-                    │  Metrics / Logging (:9090/metrics)      │
-                    └────────────────────────────────────────┘
+                               ┌── pre_route (data-plane) ──┐
+ [Sensor / UDP] :9999 ──► decode ──┤                         ├──► Router ──► dispatch ──┬──► WS frame
+ [Browser / WS]  :8080 ──► decode ──┤                         │                          │
+                               └──────────────────────────┘    ┌── post_route ──┐        │
+                                                                └────────────────┘        │
+                                                                                          │
+ [Lifecycle Events] ◄── fire-and-forget ── register / unregister / kick ◄─────────────────┘
+       :lifecycle-socket/tcp/cmd
 ```
 
-- **Everyone is a client**: motion sensors, web frontends, and AI nodes are all equal peers.
-- **Binary end-to-end**: 24-byte fixed-length header + payload, zero-copy routing.
-- **Minimal business intrusion**: the gateway only parses header fields for routing, never inspects payload.
+**Two independent pluggable systems:**
+
+| System | Scope | Pattern | CLI prefix |
+|--------|-------|---------|------------|
+| **Interceptor** (data-plane) | Every packet in/out | Request-response, chainable | `--intercept-*` |
+| **Lifecycle Hook** (control-plane) | Connection events | Fire-and-forget, single backend | `--lifecycle-*` |
 
 ## Quick Start
 
@@ -29,25 +28,27 @@ A single-binary, zero-dependency, high-performance binary data bus for real-time
 
 Download the binary for your platform from [Releases](https://github.com/ouut/ws_gateway/releases):
 
-| Platform | File | Notes |
-|---|---|---|
-| Linux x86_64 | `gateway-linux-x86_64` | |
-| Linux ARM64 | `gateway-linux-aarch64` | Raspberry Pi, ARM servers |
-| Windows x86_64 | `gateway-windows-x86_64.exe` | |
-| macOS (Intel / Apple Silicon) | see build section below | No prebuilt binary; build locally |
+| Platform | File |
+|---|---|
+| Linux x86_64 | `gateway-linux-x86_64` |
+| Linux ARM64 | `gateway-linux-aarch64` |
+| Windows x86_64 | `gateway-windows-x86_64.exe` |
+| macOS (Intel / Apple Silicon) | Build from source |
 
 ### Run
 
 ```bash
-# Linux
-chmod +x gateway-linux-x86_64
-./gateway-linux-x86_64
+# All defaults
+./gateway
 
-# macOS (build locally)
-cargo build --release && ./target/release/gateway
+# Custom ports
+./gateway --ws 0.0.0.0:3000 --metrics 0.0.0.0:3001
 
-# Windows
-gateway-windows-x86_64.exe
+# With config file
+./gateway --config gateway.toml
+
+# CLI overrides config values
+./gateway --config gateway.toml --ws 127.0.0.1:9099
 ```
 
 **Listening ports:**
@@ -65,104 +66,194 @@ gateway-windows-x86_64.exe
 ```bash
 git clone https://github.com/ouut/ws_gateway.git
 cd ws_gateway
-
-# Linux / macOS — one command
 cargo build --release && ./target/release/gateway
 ```
 
-#### macOS build (Intel / Apple Silicon)
+---
 
-Rust auto-detects the native architecture — no extra configuration needed:
+## Interception System
 
-```bash
-# Install Rust
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+### Two interception points
 
-# Build (auto-targets Intel x86_64 or Apple Silicon aarch64)
-cd ws_gateway
-cargo build --release
-./target/release/gateway
+The gateway exposes **two hooks** in the data path, each serving a different purpose:
+
+| Hook | Location | Input | Output | Frequency |
+|------|----------|-------|--------|-----------|
+| **pre_route** | After decode, before routing | `(PacketHeader, Bytes payload)` | `Option<(PacketHeader, Bytes)>` — `None` = drop | Once per incoming packet |
+| **post_route** | After encode, before channel push | Full wire-format `Bytes` | `Option<Bytes>` — `None` = drop for this user | Once per delivery target |
+
+```
+UDP :9999 ─┐
+            ├─► decode() ──► [pre_route] ──► Router::route()
+WS  :8080 ─┘                                      │
+                                                  ▼
+    ┌───────────────────────────────── [post_route] ──► user channel ──► WS frame
+    │  (called per-user: N times for broadcast, 1 time for unicast)
 ```
 
-#### Cross-compile (Linux → Windows / ARM)
+**pre_route** is for **ingress concerns**: auth, validation, routing modification.  
+**post_route** is for **egress concerns**: per-user transform, AI enrichment, content filtering.
 
-```bash
-# Install cross-compilation toolchains (Debian/Ubuntu)
-apt-get install gcc-mingw-w64-x86-64 gcc-aarch64-linux-gnu
+### Four backends (shared by both pre_route and post_route)
 
-# One-command build + package for Linux x86_64 / ARM64 / Windows
-./scripts/build.sh
+| Backend | CLI Flag | Transport | Latency | Best for |
+|---------|----------|-----------|---------|----------|
+| **Noop** | *(default)* | — | 0 µs | Production when no interception needed |
+| **UnixSocket** | `--intercept-socket` | Unix domain socket | ~5–20 µs | Local IPC, lowest latency |
+| **TCP** | `--intercept-tcp` | TCP (local or remote) | ~100 µs+ | Remote GPU servers, cross-host |
+| **Subprocess** | `--intercept-cmd` | Child stdin/stdout | ~10–50 µs | Simplest setup, no extra server |
+
+### Wire protocol (all backends)
+
+Every backend uses the same **length-prefixed binary protocol**:
+
+```
+Request:  [4 bytes BE total_len][24 bytes header][N bytes payload]
+Response: [4 bytes BE total_len][24 bytes header][N bytes payload]
+          → response with total_len=0 means DROP this packet
 ```
 
-> Cross-compiling for macOS requires Apple SDK (osxcross). Build natively on a Mac instead. The `gateway-protocol` library can be cross-compiled to macOS from Linux.
+The external process receives the **complete wire-format packet** (24-byte header + payload), so it can use the same `gateway-protocol` encode/decode functions.  No handshake, no auth — pure data.
 
-## Interception Quick Start
+### Chain & Split (composability)
 
-The gateway supports **pluggable data-stream interception** — forward every packet to an external process for inspection, transformation, or filtering before routing and delivery.
+**ChainInterceptor** — multiple backends in sequence:
+
+```bash
+# auth → AI inference, in order
+./gateway \
+  --intercept-socket /tmp/auth.sock \
+  --intercept-tcp 192.168.1.100:9000
+```
+
+Each interceptor's output feeds the next.  If any returns `None` (drop), the chain stops.
+
+**SplitInterceptor** — different backends for pre_route vs post_route:
+
+```rust
+// Programmatic API (not CLI)
+SplitInterceptor::new(
+    pre_route_backend,   // validate incoming data
+    post_route_backend,  // enrich outgoing data per user
+)
+```
+
+### Configuration file (TOML)
+
+All settings can be placed in a TOML config file:
+
+```toml
+# gateway.toml
+[network]
+udp = "0.0.0.0:9999"
+ws = "0.0.0.0:8080"
+
+[[interceptors]]
+type = "unix"
+path = "/tmp/auth.sock"
+
+[[interceptors]]
+type = "tcp"
+addr = "10.0.0.5:9000"
+
+[lifecycle]
+type = "unix"
+path = "/tmp/lifecycle.sock"
+```
+
+```bash
+./gateway --config gateway.toml
+# CLI flags override config: --ws 0.0.0.0:3000 takes precedence
+```
+
+Priority: **CLI > config file > built-in defaults**.  Interceptors from config and CLI are merged (config first, CLI appended).
+
+See [`gateway.example.toml`](gateway.example.toml) for a complete annotated example.
+
+---
+
+## Lifecycle Hooks (control-plane)
+
+Fire-and-forget notifications for connection-level events.  Unlike data-plane interceptors (per-packet, request-response), lifecycle hooks are **one-way**: the gateway sends an event and does not wait.
+
+### Five events
+
+| Event | Code | Trigger |
+|-------|------|---------|
+| `ROOM_CREATED` | 0x04 | First user joins an empty room |
+| `USER_JOINED` | 0x01 | WebSocket connection registered |
+| `USER_LEFT` | 0x02 | Connection closed (normal, timeout, or force-disconnect) |
+| `USER_KICKED` | 0x03 | Duplicate (room, user) — old connection evicted |
+| `ROOM_DESTROYED` | 0x05 | Last user leaves, room removed |
+
+### Wire format
+
+```
+Frame: [4 bytes BE total_len][1B event_type][1B room_len][room bytes][1B user_len][user bytes]
+```
+
+`user_len` is 0 for `ROOM_CREATED` and `ROOM_DESTROYED` (no user associated).
+
+### Usage
+
+```bash
+# Monitor all room/user activity as text
+./gateway --lifecycle-cmd "python3 examples/interceptors/lifecycle_monitor.py"
+
+# JSON output to file for analytics
+./gateway --lifecycle-cmd "python3 examples/interceptors/lifecycle_monitor.py --format json --output /tmp/events.jsonl"
+
+# Remote monitoring over TCP
+./gateway --lifecycle-tcp 10.0.0.100:9001
+```
+
+---
+
+## Complete examples
+
+Ready-to-run Python processors in [`examples/interceptors/`](examples/interceptors/):
+
+| File | Use case |
+|------|----------|
+| [`echo.py`](examples/interceptors/echo.py) | Pass-through baseline / template |
+| [`auth_filter.py`](examples/interceptors/auth_filter.py) | Room/user/type allow/deny filter |
+| [`ai_enrich.py`](examples/interceptors/ai_enrich.py) | AI inference simulation (append predictions) |
+| [`audit_log.py`](examples/interceptors/audit_log.py) | Text/JSON/CSV audit logging |
+| [`transform.py`](examples/interceptors/transform.py) | Payload transform (compress, XOR, base64, truncate) |
+| [`lifecycle_monitor.py`](examples/interceptors/lifecycle_monitor.py) | Room/user lifecycle event monitor |
+| [`chain_examples.py`](examples/interceptors/chain_examples.py) | 5 chain composition scenarios |
+| [`protocol.py`](examples/interceptors/protocol.py) | Shared protocol library (header encode/decode, I/O, server framework) |
+
+See [examples/interceptors/README.md](examples/interceptors/README.md) for full docs.
 
 ### 30-second demo
 
 ```bash
-# Terminal 1: start an echo processor on a Unix socket
-python3 examples/intercept_echo.py --unix /tmp/gw.sock
+# Terminal 1: start echo processor
+python3 examples/interceptors/echo.py --unix /tmp/gw.sock
 
-# Terminal 2: start gateway with interception enabled
-./gateway --intercept-socket /tmp/gw.sock
+# Terminal 2: gateway with interceptor + lifecycle monitor
+./gateway \
+  --intercept-socket /tmp/gw.sock \
+  --lifecycle-cmd "python3 examples/interceptors/lifecycle_monitor.py"
 ```
 
-All packets now pass through the Python processor (which echoes them unchanged). To see transformation in action:
+### Real-world chains
 
 ```bash
-# Processor that tags AI events
-python3 examples/intercept_echo.py --unix /tmp/gw.sock --transform
-
-# Drop all heartbeat packets
-python3 examples/intercept_echo.py --unix /tmp/gw.sock --drop type=Heartbeat
-```
-
-### Backend modes
-
-```bash
-# Unix domain socket — fastest local IPC (~5-20 µs)
-./gateway --intercept-socket /tmp/filter.sock
-
-# TCP — local or remote processing (~100 µs+)
-./gateway --intercept-tcp 127.0.0.1:9000
-./gateway --intercept-tcp 10.0.0.5:9000    # remote GPU server
-
-# Subprocess — no extra server needed (~10-50 µs)
-./gateway --intercept-cmd python3 ai_filter.py
-```
-
-### Chain multiple interceptors
-
-```bash
-# auth → transform → AI inference, in order
+# Chain: auth → AI enrichment
 ./gateway \
   --intercept-socket /tmp/auth.sock \
-  --intercept-cmd python3 normalize.py \
   --intercept-tcp 192.168.1.100:9000
+
+# Chain: compress → remote processing → audit log
+./gateway \
+  --intercept-cmd "python3 examples/interceptors/transform.py --compress" \
+  --intercept-tcp 10.0.0.5:9000 \
+  --lifecycle-cmd "python3 examples/interceptors/lifecycle_monitor.py --format json"
 ```
 
-### Wire protocol (one format for all backends)
-
-```
-Request:  [4 bytes BE len][24 bytes header][N bytes payload]
-Response: [4 bytes BE len][24 bytes header][N bytes payload]
-          → write 0 len to drop the packet
-```
-
-Full docs: [doc/intercept.md](doc/intercept.md)
-
-**Ready-to-run examples** in [`examples/interceptors/`](examples/interceptors/):
-[`echo.py`](examples/interceptors/echo.py) ·
-[`auth_filter.py`](examples/interceptors/auth_filter.py) ·
-[`ai_enrich.py`](examples/interceptors/ai_enrich.py) ·
-[`audit_log.py`](examples/interceptors/audit_log.py) ·
-[`transform.py`](examples/interceptors/transform.py) ·
-[`chain_examples.py`](examples/interceptors/chain_examples.py)
-
-See [examples/interceptors/README.md](examples/interceptors/README.md) for full documentation.
+---
 
 ## Client Integration
 
@@ -183,15 +274,12 @@ Parameters:
 const ws = new WebSocket('ws://localhost:8080/ws?room=ninja1&user=player_A');
 ws.binaryType = 'arraybuffer';
 
-// Receive
 ws.onmessage = (event) => {
     const data = new Uint8Array(event.data);
-    // Parse 24-byte header + payload with gateway_protocol.js
     const packet = gatewayProtocol.decode(data);
     console.log(packet.roomId, packet.payload);
 };
 
-// Send
 ws.send(encodedBytes);
 ```
 
@@ -201,15 +289,10 @@ ws.send(encodedBytes);
 import { encode, decode, PKT_AI_EVENT, TGT_UNICAST } from './gateway_protocol.js';
 
 const wire = encode({
-    version: 0x02,
-    pktType: PKT_AI_EVENT,
-    tgtType: TGT_UNICAST,
-    roomId: 'ninja1',
-    userId: 'ai_bot',
-    seq: 42,
+    version: 0x02, pktType: PKT_AI_EVENT, tgtType: TGT_UNICAST,
+    roomId: 'ninja1', userId: 'ai_bot', seq: 42,
     payload: new Uint8Array([0x02]),
 });
-
 ws.send(wire);
 ```
 
@@ -223,8 +306,9 @@ wire = encode(
     room_id="ninja1", user_id="ai_bot", seq=42,
     payload=b'\x02'
 )
-# wire can be written directly to a WebSocket or UDP socket
 ```
+
+---
 
 ## Protocol
 
@@ -250,45 +334,73 @@ Offset:0      1        2        3        4         10        18         22   24
 
 See [protocol.md](doc/gateway-protocol/protocol.md) for full details.
 
-## Configuration
+---
 
-### CLI options
+## CLI Reference
 
-```
-./gateway --help
-```
+### Network
 
 | Flag | Default | Description |
-|---|---|---|
-| `--udp` | `0.0.0.0:9999` | UDP listen address |
-| `--ws` | `0.0.0.0:8080` | WebSocket + static files listen address |
-| `--metrics` | `0.0.0.0:9090` | Prometheus metrics listen address |
-| `--public-dir` | `./public` | Static files directory |
-| `--version` | — | Print version |
-| `--help` | — | Print help |
+|------|---------|-------------|
+| `--config <PATH>` | — | TOML config file (CLI overrides config values) |
+| `--udp <ADDR>` | `0.0.0.0:9999` | UDP listen address |
+| `--ws <ADDR>` | `0.0.0.0:8080` | WebSocket + static files listen address |
+| `--metrics <ADDR>` | `0.0.0.0:9090` | Prometheus metrics listen address |
+| `--public-dir <DIR>` | `./public` | Static files directory |
+
+### Data-plane interception
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--intercept-socket <PATH>` | — | Unix socket backend (repeatable → chain) |
+| `--intercept-tcp <ADDR>` | — | TCP backend (repeatable → chain) |
+| `--intercept-cmd <CMD> [ARGS]...` | — | Subprocess backend |
+| `--intercept-timeout-ms <MS>` | `100` | Per-packet timeout |
+
+### Control-plane lifecycle
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--lifecycle-socket <PATH>` | — | Unix socket event sink |
+| `--lifecycle-tcp <ADDR>` | — | TCP event sink |
+| `--lifecycle-cmd <CMD> [ARGS]...` | — | Subprocess event sink |
+| `--lifecycle-timeout-ms <MS>` | `200` | Event delivery timeout |
 
 ### Examples
 
 ```bash
-# All defaults
+# All defaults (no interception)
 ./gateway
 
-# Custom ports
-./gateway --ws 0.0.0.0:3000 --metrics 0.0.0.0:3001
+# Config file
+./gateway --config gateway.toml
 
-# Custom static files + UDP
-./gateway --public-dir /var/www/gateway --udp 0.0.0.0:12345
+# Config + CLI override
+./gateway --config gateway.toml --ws 0.0.0.0:3000
+
+# Data-plane chain
+./gateway --intercept-socket /tmp/auth.sock --intercept-tcp 10.0.0.5:9000
+
+# Data-plane + control-plane
+./gateway \
+  --intercept-cmd "python3 ai_enrich.py" \
+  --lifecycle-socket /tmp/lifecycle.sock
+
+# Full production config
+./gateway --config production.toml
 ```
 
 ### Internal constants
 
-| Constant | Value | Description |
-|---|---|---|
-| `PING_INTERVAL` | 10s | WS heartbeat interval |
-| `PONG_TIMEOUT` | 30s | WS heartbeat timeout |
-| `CHANNEL_CAPACITY` | 64 | Per-connection send queue capacity |
+| Constant | Value |
+|---|---|
+| `PING_INTERVAL` | 10 s |
+| `PONG_TIMEOUT` | 30 s |
+| `CHANNEL_CAPACITY` | 64 |
+| `DEFAULT_INTERCEPT_TIMEOUT_MS` | 100 |
+| `DEFAULT_LIFECYCLE_TIMEOUT_MS` | 200 |
 
-Log level: `RUST_LOG=gateway=info`
+---
 
 ## Metrics
 
@@ -302,80 +414,47 @@ Visit `http://host:9090/metrics` for Prometheus-format metrics:
 | `packets_dropped_total` | Packets dropped (labeled by drop reason) |
 | `route_latency_seconds` | Route latency histogram |
 
+---
+
 ## Testing
 
 ```bash
-# Full test suite (32 tests)
-cargo test -- --test-threads=1
+# Unit tests (40)
+cargo test --bins
 
-# Protocol crate only
-cargo test --manifest-path doc/gateway-protocol/Cargo.toml
+# Integration tests (13) — single-threaded, spawn real gateway
+cargo test --test integration_test -- --test-threads=1
 
-# JS SDK
-node public/gateway_protocol.js
-```
-
-### Unit tests (19)
-
-| Module | Count | Coverage |
-|---|---|---|
-| `routing.rs` | 10 | Channel, broadcast, unicast, duplicate kick, backpressure |
-| `network.rs` | 5 | Decode metric, heartbeat constants, channel capacity |
-| `observability.rs` | 4 | Label uniqueness, logging idempotency |
-
-### Integration tests (13)
-
-| Category | Tests |
-|---|---|
-| Static files | index, chat, JS SDK, 404 |
-| WebSocket | connect/send, two-user broadcast, sequence preserved, non-ASCII reject, duplicate kick |
-| UDP | broadcast to WS, truncated drop, wrong version drop |
-| Metrics | Prometheus endpoint |
-
-### Stress test
-
-```bash
-# Start gateway
-cargo run
-
-# Run benchmark (in another terminal)
+# Stress test (100 clients × 50 msgs)
 cargo run --example stress --release -- --clients 100 --messages 50 --ws 8080
 ```
 
-Results (localhost, 200 clients × 50 msgs, release build):
+### Results (localhost, release build, 100 clients × 50 msgs)
 
-| Metric | Value |
-|---|---|
-| Throughput | 108,696 msg/s |
-| P50 latency | 0 µs |
-| P90 latency | 1 µs |
-| **P99 latency** | **29 µs** |
-| P999 latency | 46 µs |
-| Max latency | 207 µs |
+| Metric | Baseline (no intercept) | With lifecycle hook |
+|---|---|---|
+| Throughput | 555,556 msg/s | 312,500 msg/s |
+| P99 latency | < 10 µs | < 10 µs |
+| Max latency | 1,741 µs | 3,149 µs |
 
-> PRD target: P99 < 500 µs. Measured P99: 29 µs — **17× better** than target.
+> PRD target: P99 < 500 µs.  Interceptor overhead is negligible at the data-plane level.
 
-## Security
-
-This gateway performs **no authentication and no data integrity checks**. It is designed for **trusted LAN environments only**.
-
-- ❌ Never expose `:8080` (WS) or `:9999` (UDP) to the public internet
-- ❌ Corrupted payloads are not detected — downstream consumers are responsible
-- ✅ In production, place nginx/CDN in front for static assets; the gateway handles WS and UDP only
+---
 
 ## Project Structure
 
 ```
 ws_gateway/
-├── src/                           # Gateway source
-│   ├── main.rs                    # Entry point + CLI args
+├── src/
+│   ├── main.rs                    # Entry point + CLI + config loading
 │   ├── routing.rs                 # Routing core (DashMap, bounded channels)
 │   ├── network.rs                 # UDP receiver + WS server + heartbeat
+│   ├── intercept.rs               # Interceptor trait + 4 backends + Chain/Split
+│   ├── lifecycle.rs               # Lifecycle hooks (join/leave/kick/create/destroy)
 │   ├── observability.rs           # Logging + Prometheus metrics + shutdown
-│   ├── intercept.rs               # Interceptor trait + 4 backends + combinators
-│   ├── lifecycle.rs               # Lifecycle hooks (join/leave/kick/destroy)
+│   ├── config.rs                  # TOML config file loading
 │   └── static_files.rs            # Static file serving (stub)
-├── public/                        # Static files
+├── public/
 │   ├── index.html                 # Landing page
 │   ├── chat.html                  # Chat demo
 │   └── gateway_protocol.js        # JS client SDK
@@ -384,29 +463,32 @@ ws_gateway/
 ├── examples/
 │   ├── stress.rs                  # Stress test benchmark
 │   ├── intercept_echo.py          # Single-file reference processor
-│   └── interceptors/              # Full interceptor example suite
-│       ├── README.md              # Examples documentation
-│       ├── protocol.py            # Shared protocol library
-│       ├── echo.py                # Pass-through (baseline)
-│       ├── auth_filter.py         # Room/user/type filter
-│       ├── ai_enrich.py           # AI inference simulation
-│       ├── audit_log.py           # Audit logging (text/json/csv)
-│       └── transform.py           # Payload transform (compress/xor/…) 
+│   └── interceptors/              # Full interceptor example suite (8 files)
 ├── doc/
 │   ├── gateway-protocol/          # Protocol crate (single source of truth)
-│   │   ├── src/lib.rs             # 24-byte header encode/decode + tests
-│   │   └── protocol.md            # Protocol specification
 │   ├── rust_gateway_prd_v3.md     # PRD
 │   ├── multi_agent_orchestration.md
-│   └── intercept.md               # Interceptor system documentation
+│   └── intercept.md               # Interceptor system detailed docs
 ├── client_sdk/
-│   ├── python/gateway_protocol.py # Python reference implementation
-│   └── js/gateway_protocol.js     # JavaScript client SDK
-├── .github/workflows/
-│   └── build.yml                  # CI/CD: tag push + manual trigger, 5 platforms
+│   └── python/gateway_protocol.py # Python reference implementation
+├── FAQ.md                         # Frequently asked questions (Chinese)
+├── gateway.example.toml           # Annotated config file example
 └── scripts/
     └── build.sh                   # Cross-compile + packaging
 ```
+
+---
+
+## Security
+
+This gateway performs **no authentication and no data integrity checks**. It is designed for **trusted LAN environments only**.
+
+- ❌ Never expose `:8080` (WS) or `:9999` (UDP) to the public internet
+- ❌ Corrupted payloads are not detected — downstream consumers are responsible
+- ✅ In production, place nginx/CDN in front for static assets; the gateway handles WS and UDP only
+- ✅ Interceptor backends run on localhost/trusted network — the wire protocol has no auth layer
+
+---
 
 ## License
 

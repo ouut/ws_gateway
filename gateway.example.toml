@@ -1,0 +1,65 @@
+# gateway.example.toml — sample configuration for ws_gateway
+#
+# Usage:
+#   ./gateway --config gateway.toml
+#
+# CLI flags override config file values.
+# All sections are optional — unset fields use built-in defaults.
+
+# ── Network ──────────────────────────────────────────────────────────────
+
+[network]
+udp = "0.0.0.0:9999"
+ws = "0.0.0.0:8080"
+metrics = "0.0.0.0:9090"
+public_dir = "./public"
+
+# Global timeout for interceptor backends (per-packet, ms).
+# Default: 100 ms.  Can be overridden per-interceptor with `timeout_ms`.
+intercept_timeout_ms = 100
+
+# Timeout for lifecycle event delivery (ms).  Default: 200 ms.
+lifecycle_timeout_ms = 200
+
+
+# ── Data-plane Interceptors (chain — executed in order) ─────────────────
+#
+# Each [[interceptors]] entry is one processing stage.
+# Supported types: "unix", "tcp", "subprocess"
+
+# Stage 1: local Unix-socket authenticator
+[[interceptors]]
+type = "unix"
+path = "/tmp/gateway_auth.sock"
+
+# Stage 2: remote GPU AI inference server
+[[interceptors]]
+type = "tcp"
+addr = "192.168.1.100:9000"
+
+# Stage 3: local Python subprocess for format conversion
+# [[interceptors]]
+# type = "subprocess"
+# cmd = "python3"
+# args = ["examples/interceptors/transform.py", "--compress"]
+
+
+# ── Control-plane Lifecycle Hook (single backend) ────────────────────────
+#
+# Receives fire-and-forget event notifications:
+#   ROOM_CREATED, USER_JOINED, USER_LEFT, USER_KICKED, ROOM_DESTROYED
+
+[lifecycle]
+type = "unix"
+path = "/tmp/gateway_lifecycle.sock"
+
+# Or use TCP for a remote monitor:
+# [lifecycle]
+# type = "tcp"
+# addr = "127.0.0.1:9001"
+
+# Or use a subprocess for JSON logging:
+# [lifecycle]
+# type = "subprocess"
+# cmd = "python3"
+# args = ["examples/interceptors/lifecycle_monitor.py", "--format", "json", "--output", "/tmp/events.jsonl"]
