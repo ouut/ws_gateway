@@ -27,6 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+use crate::intercept::{Interceptor, NoopInterceptor};
+use crate::lifecycle::{self, LifecycleHook, NoopLifecycleHook};
+
 // ---------------------------------------------------------------------------
 // Type aliases
 // ---------------------------------------------------------------------------
@@ -180,13 +183,24 @@ impl<T> BoundedReceiver<T> {
 #[derive(Clone)]
 pub struct Router {
     rooms: Arc<DashMap<RoomID, DashMap<UserID, BoundedSender<Bytes>>>>,
+    interceptor: Arc<dyn Interceptor>,
+    lifecycle_hook: Arc<dyn LifecycleHook>,
 }
 
 impl Router {
-    /// Create an empty router.
-    pub fn new() -> Self {
+    /// Create a router with the given interceptor and lifecycle hook.
+    ///
+    /// When no external interception / lifecycle notification is needed pass
+    /// `Arc::new(NoopInterceptor)` and `Arc::new(NoopLifecycleHook)` — the
+    /// compiler will devirtualise the no-op calls in release builds.
+    pub fn new(
+        interceptor: Arc<dyn Interceptor>,
+        lifecycle_hook: Arc<dyn LifecycleHook>,
+    ) -> Self {
         Self {
             rooms: Arc::new(DashMap::new()),
+            interceptor,
+            lifecycle_hook,
         }
     }
 
@@ -201,21 +215,61 @@ impl Router {
             .entry(room_id.to_string())
             .or_insert_with(DashMap::new);
 
-        if let Some(_old) = room.insert(user_id.to_string(), tx) {
+        let kicked = room.insert(user_id.to_string(), tx).is_some();
+
+        // Detect room creation: first user in a previously empty room.
+        // DashMap sharded locking means this is best-effort (rare duplicate
+        // ROOM_CREATED possible under concurrent first-joins, which is
+        // acceptable for a fire-and-forget notification).
+        let is_new_room = !kicked && room.len() == 1;
+
+        if kicked {
             warn!(
                 "Duplicate connection kicked: room={room_id} user={user_id}"
             );
+            self.lifecycle_hook.notify(
+                lifecycle::event::USER_KICKED, room_id, Some(user_id),
+            );
         }
+
+        if is_new_room {
+            self.lifecycle_hook.notify(
+                lifecycle::event::ROOM_CREATED, room_id, None,
+            );
+        }
+
+        self.lifecycle_hook.notify(
+            lifecycle::event::USER_JOINED, room_id, Some(user_id),
+        );
     }
 
     /// Remove a connection.
     ///
     /// If the room becomes empty after removal the whole room entry is
-    /// destroyed (DEBUG log).
+    /// destroyed (DEBUG log).  Fires `USER_LEFT` and (if last user)
+    /// `ROOM_DESTROYED` lifecycle hooks.
     pub fn unregister(&self, room_id: &str, user_id: &str) {
         let room_id = room_id.to_string();
         let user_id = user_id.to_string();
+
+        // Detect whether this is the last user (for ROOM_DESTROYED).
+        let was_last = self
+            .rooms
+            .get(&room_id)
+            .map(|r| r.len() == 1 && r.contains_key(&user_id))
+            .unwrap_or(false);
+
         Self::unregister_internal(&self.rooms, &room_id, &user_id);
+
+        self.lifecycle_hook.notify(
+            lifecycle::event::USER_LEFT, &room_id, Some(&user_id),
+        );
+
+        if was_last {
+            self.lifecycle_hook.notify(
+                lifecycle::event::ROOM_DESTROYED, &room_id, None,
+            );
+        }
     }
 
     /// Static helper so spawned tasks can unregister without holding a full
@@ -245,6 +299,17 @@ impl Router {
     ///
     /// Called by the network layer after `PacketHeader::decode` succeeds.
     pub async fn route(&self, header: PacketHeader, payload: Bytes) {
+        // -- pre_route interceptor hook ---------------------------------
+        let (header, payload) =
+            match self.interceptor.pre_route(&header, &payload).await {
+                Some((h, p)) => (h, p),
+                None => {
+                    debug!("Packet dropped by pre_route interceptor");
+                    return;
+                }
+            };
+        // ---------------------------------------------------------------
+
         let room_id = header.room_id_str();
 
         // Resolve the target room.
@@ -274,7 +339,7 @@ impl Router {
                         &payload,
                         &target_user,
                         &tx,
-                    );
+                    ).await;
                 }
             }
             TargetType::Unicast => {
@@ -287,7 +352,7 @@ impl Router {
                             &payload,
                             target_user,
                             &tx,
-                        );
+                        ).await;
                     }
                     None => {
                         debug!(
@@ -304,7 +369,7 @@ impl Router {
 
     /// Apply per-packet-type backpressure policy and deliver `payload` to a
     /// single user.
-    fn dispatch(
+    async fn dispatch(
         &self,
         header: &PacketHeader,
         payload: &Bytes,
@@ -312,6 +377,20 @@ impl Router {
         tx: &BoundedSender<Bytes>,
     ) {
         let packet = header.encode(payload);
+
+        // -- post_route interceptor hook --------------------------------
+        let packet = match self.interceptor.post_route(&packet).await {
+            Some(p) => p,
+            None => {
+                debug!(
+                    "Packet dropped by post_route interceptor \
+                     (user={target_user})"
+                );
+                return;
+            }
+        };
+        // ---------------------------------------------------------------
+
         match header.packet_type {
             PacketType::RawMotion => {
                 // Real-time priority: drop oldest frame, insert newest.
@@ -331,6 +410,7 @@ impl Router {
                         // Spawn a task that retries with a 50 ms budget.
                         // On final failure it unregisters the connection.
                         let rooms = Arc::clone(&self.rooms);
+                        let lifecycle_hook = Arc::clone(&self.lifecycle_hook);
                         let tx = tx.clone();
                         let room_id = header.room_id_str().to_string();
                         let user_id = target_user.to_string();
@@ -350,6 +430,19 @@ impl Router {
                                         &room_id,
                                         &user_id,
                                     );
+                                    lifecycle_hook.notify(
+                                        lifecycle::event::USER_LEFT,
+                                        &room_id,
+                                        Some(&user_id),
+                                    );
+                                    // Check if room was destroyed.
+                                    if !rooms.contains_key(&room_id) {
+                                        lifecycle_hook.notify(
+                                            lifecycle::event::ROOM_DESTROYED,
+                                            &room_id,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                         });
@@ -385,7 +478,7 @@ impl Router {
 
 impl Default for Router {
     fn default() -> Self {
-        Self::new()
+        Self::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook))
     }
 }
 
@@ -449,7 +542,7 @@ mod tests {
     /// Register + duplicate kick.
     #[tokio::test]
     async fn duplicate_kick() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let (tx1, _rx1) = bounded::<Bytes>(8);
         let (tx2, _rx2) = bounded::<Bytes>(8);
 
@@ -463,7 +556,7 @@ mod tests {
     /// Unicast to missing user → silent drop (no panic).
     #[tokio::test]
     async fn unicast_missing_user() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let (tx, _rx) = bounded::<Bytes>(8);
         router.register("room1", "bob", tx);
 
@@ -483,7 +576,7 @@ mod tests {
     /// Broadcast to missing room → silent drop (no panic).
     #[tokio::test]
     async fn broadcast_missing_room() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let header = PacketHeader::new(
             PacketType::AiEvent,
             TargetType::Broadcast,
@@ -500,7 +593,7 @@ mod tests {
     /// Room cleanup on last user leaving.
     #[tokio::test]
     async fn room_cleanup() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let (tx, _rx) = bounded::<Bytes>(8);
         router.register("room1", "alice", tx);
         assert!(router.rooms.contains_key("room1"));
@@ -511,7 +604,7 @@ mod tests {
     /// Broadcast delivers to all users in the room.
     #[tokio::test]
     async fn broadcast_delivers_to_all() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         // Two users in the same room.
         let (tx1, mut rx1) = bounded::<Bytes>(8);
         let (tx2, mut rx2) = bounded::<Bytes>(8);
@@ -540,7 +633,7 @@ mod tests {
     /// Unicast delivers only to the targeted user.
     #[tokio::test]
     async fn unicast_delivers_to_one() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let (tx1, mut rx1) = bounded::<Bytes>(8);
         let (tx2, mut rx2) = bounded::<Bytes>(8);
         router.register("room1", "alice", tx1);
@@ -568,7 +661,7 @@ mod tests {
     /// RawMotion uses send_drop_oldest (eviction on full channel).
     #[tokio::test]
     async fn raw_motion_drops_oldest() {
-        let router = Router::new();
+        let router = Router::new(Arc::new(NoopInterceptor), Arc::new(NoopLifecycleHook));
         let (tx, mut rx) = bounded::<Bytes>(2); // tiny capacity
         router.register("room1", "alice", tx);
 

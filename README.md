@@ -96,6 +96,74 @@ apt-get install gcc-mingw-w64-x86-64 gcc-aarch64-linux-gnu
 
 > Cross-compiling for macOS requires Apple SDK (osxcross). Build natively on a Mac instead. The `gateway-protocol` library can be cross-compiled to macOS from Linux.
 
+## Interception Quick Start
+
+The gateway supports **pluggable data-stream interception** — forward every packet to an external process for inspection, transformation, or filtering before routing and delivery.
+
+### 30-second demo
+
+```bash
+# Terminal 1: start an echo processor on a Unix socket
+python3 examples/intercept_echo.py --unix /tmp/gw.sock
+
+# Terminal 2: start gateway with interception enabled
+./gateway --intercept-socket /tmp/gw.sock
+```
+
+All packets now pass through the Python processor (which echoes them unchanged). To see transformation in action:
+
+```bash
+# Processor that tags AI events
+python3 examples/intercept_echo.py --unix /tmp/gw.sock --transform
+
+# Drop all heartbeat packets
+python3 examples/intercept_echo.py --unix /tmp/gw.sock --drop type=Heartbeat
+```
+
+### Backend modes
+
+```bash
+# Unix domain socket — fastest local IPC (~5-20 µs)
+./gateway --intercept-socket /tmp/filter.sock
+
+# TCP — local or remote processing (~100 µs+)
+./gateway --intercept-tcp 127.0.0.1:9000
+./gateway --intercept-tcp 10.0.0.5:9000    # remote GPU server
+
+# Subprocess — no extra server needed (~10-50 µs)
+./gateway --intercept-cmd python3 ai_filter.py
+```
+
+### Chain multiple interceptors
+
+```bash
+# auth → transform → AI inference, in order
+./gateway \
+  --intercept-socket /tmp/auth.sock \
+  --intercept-cmd python3 normalize.py \
+  --intercept-tcp 192.168.1.100:9000
+```
+
+### Wire protocol (one format for all backends)
+
+```
+Request:  [4 bytes BE len][24 bytes header][N bytes payload]
+Response: [4 bytes BE len][24 bytes header][N bytes payload]
+          → write 0 len to drop the packet
+```
+
+Full docs: [doc/intercept.md](doc/intercept.md)
+
+**Ready-to-run examples** in [`examples/interceptors/`](examples/interceptors/):
+[`echo.py`](examples/interceptors/echo.py) ·
+[`auth_filter.py`](examples/interceptors/auth_filter.py) ·
+[`ai_enrich.py`](examples/interceptors/ai_enrich.py) ·
+[`audit_log.py`](examples/interceptors/audit_log.py) ·
+[`transform.py`](examples/interceptors/transform.py) ·
+[`chain_examples.py`](examples/interceptors/chain_examples.py)
+
+See [examples/interceptors/README.md](examples/interceptors/README.md) for full documentation.
+
 ## Client Integration
 
 ### WebSocket (browser / AI client)
@@ -304,6 +372,8 @@ ws_gateway/
 │   ├── routing.rs                 # Routing core (DashMap, bounded channels)
 │   ├── network.rs                 # UDP receiver + WS server + heartbeat
 │   ├── observability.rs           # Logging + Prometheus metrics + shutdown
+│   ├── intercept.rs               # Interceptor trait + 4 backends + combinators
+│   ├── lifecycle.rs               # Lifecycle hooks (join/leave/kick/destroy)
 │   └── static_files.rs            # Static file serving (stub)
 ├── public/                        # Static files
 │   ├── index.html                 # Landing page
@@ -312,13 +382,23 @@ ws_gateway/
 ├── tests/
 │   └── integration_test.rs        # 13 integration tests
 ├── examples/
-│   └── stress.rs                  # Stress test benchmark
+│   ├── stress.rs                  # Stress test benchmark
+│   ├── intercept_echo.py          # Single-file reference processor
+│   └── interceptors/              # Full interceptor example suite
+│       ├── README.md              # Examples documentation
+│       ├── protocol.py            # Shared protocol library
+│       ├── echo.py                # Pass-through (baseline)
+│       ├── auth_filter.py         # Room/user/type filter
+│       ├── ai_enrich.py           # AI inference simulation
+│       ├── audit_log.py           # Audit logging (text/json/csv)
+│       └── transform.py           # Payload transform (compress/xor/…) 
 ├── doc/
 │   ├── gateway-protocol/          # Protocol crate (single source of truth)
 │   │   ├── src/lib.rs             # 24-byte header encode/decode + tests
 │   │   └── protocol.md            # Protocol specification
 │   ├── rust_gateway_prd_v3.md     # PRD
-│   └── multi_agent_orchestration.md
+│   ├── multi_agent_orchestration.md
+│   └── intercept.md               # Interceptor system documentation
 ├── client_sdk/
 │   ├── python/gateway_protocol.py # Python reference implementation
 │   └── js/gateway_protocol.js     # JavaScript client SDK
