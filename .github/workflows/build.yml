@@ -54,6 +54,7 @@ jobs:
         if: matrix.target.triple == 'x86_64-unknown-linux-gnu'
         run: |
           cargo test --manifest-path doc/gateway-protocol/Cargo.toml
+          cargo build
           cargo test --lib --bins
           cargo test --test integration_test -- --test-threads=1
 
