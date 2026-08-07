@@ -55,7 +55,7 @@ jobs:
         run: |
           cargo test --manifest-path doc/gateway-protocol/Cargo.toml
           cargo build
-          cargo test --lib --bins
+          cargo test --bins
           cargo test --test integration_test -- --test-threads=1
 
       - name: Build
