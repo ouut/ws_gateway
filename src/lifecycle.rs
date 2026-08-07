@@ -27,7 +27,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::Mutex as TokioMutex;
 
 // ---------------------------------------------------------------------------
@@ -92,48 +94,56 @@ impl LifecycleHook for NoopLifecycleHook {
 }
 
 // ---------------------------------------------------------------------------
-// Unix-socket notifier
+// Unix-socket notifier — unix only
 // ---------------------------------------------------------------------------
 
-pub struct UnixSocketLifecycle {
-    socket_path: String,
-    timeout: Duration,
-}
+#[cfg(unix)]
+mod unix_socket_lifecycle {
+    use super::*;
 
-impl UnixSocketLifecycle {
-    pub fn new(socket_path: String, timeout_ms: u64) -> Self {
-        Self {
-            socket_path,
-            timeout: Duration::from_millis(timeout_ms),
+    pub struct UnixSocketLifecycle {
+        pub socket_path: String,
+        pub timeout: Duration,
+    }
+
+    impl UnixSocketLifecycle {
+        pub fn new(socket_path: String, timeout_ms: u64) -> Self {
+            Self {
+                socket_path,
+                timeout: Duration::from_millis(timeout_ms),
+            }
+        }
+    }
+
+    impl LifecycleHook for UnixSocketLifecycle {
+        fn notify(&self, event_type: u8, room_id: &str, user_id: Option<&str>) {
+            let payload = super::build_event(event_type, room_id, user_id);
+            let path = self.socket_path.clone();
+            let timeout = self.timeout;
+
+            tokio::spawn(async move {
+                let result = tokio::time::timeout(timeout, async {
+                    let mut stream = UnixStream::connect(&path).await?;
+                    let len_be = (payload.len() as u32).to_be_bytes();
+                    stream.write_all(&len_be).await?;
+                    stream.write_all(&payload).await?;
+                    stream.shutdown().await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+
+                if let Err(_elapsed) = result {
+                    tracing::warn!("lifecycle Unix-socket: send timeout");
+                } else if let Err(e) = result.unwrap() {
+                    tracing::warn!("lifecycle Unix-socket: I/O error: {e}");
+                }
+            });
         }
     }
 }
 
-impl LifecycleHook for UnixSocketLifecycle {
-    fn notify(&self, event_type: u8, room_id: &str, user_id: Option<&str>) {
-        let payload = build_event(event_type, room_id, user_id);
-        let path = self.socket_path.clone();
-        let timeout = self.timeout;
-
-        tokio::spawn(async move {
-            let result = tokio::time::timeout(timeout, async {
-                let mut stream = UnixStream::connect(&path).await?;
-                let len_be = (payload.len() as u32).to_be_bytes();
-                stream.write_all(&len_be).await?;
-                stream.write_all(&payload).await?;
-                stream.shutdown().await?;
-                Ok::<(), std::io::Error>(())
-            })
-            .await;
-
-            if let Err(_elapsed) = result {
-                tracing::warn!("lifecycle Unix-socket: send timeout");
-            } else if let Err(e) = result.unwrap() {
-                tracing::warn!("lifecycle Unix-socket: I/O error: {e}");
-            }
-        });
-    }
-}
+#[cfg(unix)]
+pub use unix_socket_lifecycle::UnixSocketLifecycle;
 
 // ---------------------------------------------------------------------------
 // TCP notifier
@@ -354,6 +364,7 @@ mod tests {
         // No panic = pass
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_lifecycle_creation() {
         let hook = UnixSocketLifecycle::new("/tmp/lc.sock".into(), 100);

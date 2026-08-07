@@ -42,7 +42,9 @@ use gateway_protocol::PacketHeader;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::Mutex as TokioMutex;
 
 // ---------------------------------------------------------------------------
@@ -152,40 +154,46 @@ impl Interceptor for NoopInterceptor {
 }
 
 // ---------------------------------------------------------------------------
-// Unix-socket interceptor (local IPC)
+// Unix-socket interceptor (local IPC) — unix only
 // ---------------------------------------------------------------------------
 
 /// Forwards each packet to an external process over a **Unix-domain socket**.
 ///
 /// A new connection is established per packet — simple, robust against
 /// processor restarts, and the connect() overhead is ~a few µs.
-pub struct UnixSocketInterceptor {
-    socket_path: String,
-    timeout: Duration,
-}
+///
+/// **Not available on Windows.**  Use the TCP or subprocess backends instead.
+#[cfg(unix)]
+mod unix_socket_backend {
+    use super::*;
 
-impl UnixSocketInterceptor {
-    pub fn new(socket_path: String, timeout_ms: u64) -> Self {
-        Self {
-            socket_path,
-            timeout: Duration::from_millis(timeout_ms),
+    pub struct UnixSocketInterceptor {
+        pub socket_path: String,
+        pub timeout: Duration,
+    }
+
+    impl UnixSocketInterceptor {
+        pub fn new(socket_path: String, timeout_ms: u64) -> Self {
+            Self {
+                socket_path,
+                timeout: Duration::from_millis(timeout_ms),
+            }
+        }
+
+        pub async fn round_trip(&self, wire_bytes: &[u8]) -> Option<Bytes> {
+            let result = tokio::time::timeout(self.timeout, async {
+                let mut stream = UnixStream::connect(&self.socket_path).await?;
+                let (mut rh, mut wh) = stream.split();
+                length_prefixed_exchange(&mut wh, &mut rh, wire_bytes).await
+            })
+            .await;
+
+            super::process_result(result, "Unix-socket", &self.socket_path, self.timeout).await
         }
     }
 
-    async fn round_trip(&self, wire_bytes: &[u8]) -> Option<Bytes> {
-        let result = tokio::time::timeout(self.timeout, async {
-            let mut stream = UnixStream::connect(&self.socket_path).await?;
-            let (mut rh, mut wh) = stream.split();
-            length_prefixed_exchange(&mut wh, &mut rh, wire_bytes).await
-        })
-        .await;
-
-        process_result(result, "Unix-socket", &self.socket_path, self.timeout).await
-    }
-}
-
-#[async_trait]
-impl Interceptor for UnixSocketInterceptor {
+    #[async_trait]
+    impl Interceptor for UnixSocketInterceptor {
     async fn pre_route(
         &self,
         header: &PacketHeader,
@@ -206,6 +214,10 @@ impl Interceptor for UnixSocketInterceptor {
         self.round_trip(packet).await
     }
 }
+} // end mod unix_socket_backend
+
+#[cfg(unix)]
+pub use unix_socket_backend::UnixSocketInterceptor;
 
 // ---------------------------------------------------------------------------
 // TCP interceptor (local or remote)
@@ -642,8 +654,9 @@ mod tests {
         assert_eq!(decoded.1.as_ref(), b"abc");
     }
 
-    // -- UnixSocketInterceptor ----------------------------------------------
+    // -- UnixSocketInterceptor (unix only) ----------------------------------
 
+    #[cfg(unix)]
     #[test]
     fn unix_interceptor_creation() {
         let ic = UnixSocketInterceptor::new("/tmp/test.sock".into(), 100);
@@ -651,6 +664,7 @@ mod tests {
         assert_eq!(ic.timeout, Duration::from_millis(100));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_interceptor_missing_socket_returns_none() {
         let ic = UnixSocketInterceptor::new(
