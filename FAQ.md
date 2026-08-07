@@ -303,7 +303,20 @@ python3 examples/intercept_echo.py --unix /tmp/gw.sock
 | **pre_route**（入口） | 收到数据后、路由前 | 鉴权、数据校验、修改路由目标 |
 | **post_route**（出口） | 发送给用户前 | AI 推理注入、内容过滤、审计日志 |
 
-通过 CLI 启用的拦截器**同时作用于两个点**。如果需要对不同点使用不同处理逻辑，可以在代码中用 `SplitInterceptor`。
+默认情况下 CLI 启用的拦截器**同时作用于两个点**。
+
+### 怎么让 pre_route 和 post_route 用不同的处理器？
+
+用 `--intercept-pre-*` 和 `--intercept-post-*` 分开指定：
+
+```bash
+# pre_route → 鉴权, post_route → AI 推理
+./gateway \
+  --intercept-pre-socket /tmp/auth.sock \
+  --intercept-post-tcp 10.0.0.5:9000
+```
+
+线协议完全相同，外部进程不需要改任何代码。
 
 ---
 

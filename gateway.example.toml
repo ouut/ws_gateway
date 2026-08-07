@@ -15,39 +15,73 @@ metrics = "0.0.0.0:9090"
 public_dir = "./public"
 
 # Global timeout for interceptor backends (per-packet, ms).
-# Default: 100 ms.  Can be overridden per-interceptor with `timeout_ms`.
+# Default: 100 ms.
 intercept_timeout_ms = 100
 
 # Timeout for lifecycle event delivery (ms).  Default: 200 ms.
 lifecycle_timeout_ms = 200
 
 
-# ── Data-plane Interceptors (chain — executed in order) ─────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Data-plane Interceptors
+# ═══════════════════════════════════════════════════════════════════════════
 #
-# Each [[interceptors]] entry is one processing stage.
-# Supported types: "unix", "tcp", "subprocess"
+# Two modes:
+#
+# 1. SHARED ([[interceptors]]): same chain for BOTH pre_route and post_route.
+#    This is the default mode, backward-compatible.
+#
+# 2. DIRECTIONAL ([intercept.pre] + [intercept.post]): different chains
+#    for pre_route (ingress) and post_route (egress).
+#    When directional config is present, [[interceptors]] is ignored.
+#
+# Supported backend types: "unix", "tcp", "subprocess"
+#   - "unix" uses `path` field (Unix domain socket, not on Windows)
+#   - "tcp" uses `addr` field (host:port)
+#   - "subprocess" uses `cmd` + `args` fields
 
-# Stage 1: local Unix-socket authenticator
+
+# ── Mode 1: Shared chain (both directions) ───────────────────────────────
+
 [[interceptors]]
 type = "unix"
 path = "/tmp/gateway_auth.sock"
 
-# Stage 2: remote GPU AI inference server
 [[interceptors]]
 type = "tcp"
 addr = "192.168.1.100:9000"
 
-# Stage 3: local Python subprocess for format conversion
+
+# ── Mode 2: Directional (pre ≠ post) ─────────────────────────────────────
+#
+# Uncomment these and comment out [[interceptors]] above to use
+# different processors for ingress vs egress.
+
+# [intercept.pre]
+# type = "unix"
+# path = "/tmp/gateway_pre_auth.sock"
+
+# [intercept.post]
+# type = "tcp"
+# addr = "192.168.1.100:9000"
+
+
+# ── Per-interceptor timeout override ──────────────────────────────────────
+#
+# Each interceptor entry can have its own timeout:
+#
 # [[interceptors]]
 # type = "subprocess"
 # cmd = "python3"
 # args = ["examples/interceptors/transform.py", "--compress"]
+# timeout_ms = 200   # this interceptor gets 200ms, others use global default
 
 
-# ── Control-plane Lifecycle Hook (single backend) ────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════
+# Control-plane Lifecycle Hook (single backend, fire-and-forget)
+# ═══════════════════════════════════════════════════════════════════════════
 #
-# Receives fire-and-forget event notifications:
-#   ROOM_CREATED, USER_JOINED, USER_LEFT, USER_KICKED, ROOM_DESTROYED
+# Receives events: ROOM_CREATED, USER_JOINED, USER_LEFT, USER_KICKED, ROOM_DESTROYED
 
 [lifecycle]
 type = "unix"
@@ -63,3 +97,23 @@ path = "/tmp/gateway_lifecycle.sock"
 # type = "subprocess"
 # cmd = "python3"
 # args = ["examples/interceptors/lifecycle_monitor.py", "--format", "json", "--output", "/tmp/events.jsonl"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Equivalent CLI commands (for reference)
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Shared mode:
+#   ./gateway \
+#     --intercept-socket /tmp/gateway_auth.sock \
+#     --intercept-tcp 192.168.1.100:9000 \
+#     --lifecycle-socket /tmp/gateway_lifecycle.sock
+#
+# Directional mode (pre ≠ post):
+#   ./gateway \
+#     --intercept-pre-socket /tmp/gateway_pre_auth.sock \
+#     --intercept-post-tcp 192.168.1.100:9000 \
+#     --lifecycle-tcp 127.0.0.1:9001
+#
+# Mixed: config + CLI override
+#   ./gateway --config gateway.toml --ws 0.0.0.0:3000

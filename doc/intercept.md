@@ -189,31 +189,67 @@ while True:
   --intercept-socket /tmp/c.sock
 ```
 
-### 4.2 SplitInterceptor（分离拦截）
+### 4.2 SplitInterceptor（方向分离拦截）
 
-**程序化 API 专用（非 CLI）。** 允许 `pre_route` 和 `post_route` 使用不同的拦截器。
+**CLI 和代码 API 均支持。** 允许 `pre_route` 和 `post_route` 使用不同的拦截器。
+
+**CLI 方式（零协议变更）：**
+
+```bash
+# pre_route → 鉴权 + 格式校验
+# post_route → AI 推理
+./gateway \
+  --intercept-pre-socket /tmp/auth.sock \
+  --intercept-pre-cmd "python3 validate.py" \
+  --intercept-post-tcp 10.0.0.5:9000
+```
+
+数据流：
+```
+UDP/WS ──► pre_route ──► /tmp/auth.sock → validate.py ──► Router
+                                                              │
+Client ◄── post_route ◄── 10.0.0.5:9000 ◄── dispatch ◄───────┘
+```
+
+**代码 API 方式：**
 
 ```rust
 use intercept::{SplitInterceptor, UnixSocketInterceptor, TcpInterceptor};
 
 let interceptor = SplitInterceptor::new(
     // pre_route: 校验传感器数据
-    Arc::new(UnixSocketInterceptor::new("/tmp/motion_filter.sock", 50)),
+    Arc::new(ChainInterceptor::new(vec![
+        Arc::new(UnixSocketInterceptor::new("/tmp/auth.sock", 50)),
+    ])),
     // post_route: 给下游加入 AI 预测
     Arc::new(TcpInterceptor::new("10.0.0.5:9000", 200)),
 );
 ```
 
+**关键规则：**
+- `--intercept-pre-*` 和 `--intercept-post-*` 启用方向分离模式
+- 方向模式下，无前缀的 `--intercept-*` 被忽略
+- 外部进程**不需要改代码** — 线协议完全相同
+- Windows 上 `--intercept-*-socket` 打印 warning 并跳过
+
 ---
 
 ## 5. CLI 参数参考
 
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `--intercept-socket <PATH>` | 可重复 | — | Unix domain socket 路径 |
-| `--intercept-tcp <HOST:PORT>` | 可重复 | — | TCP 地址 |
-| `--intercept-cmd <CMD> [ARGS...]` | — | — | 子进程命令 |
-| `--intercept-timeout-ms <MS>` | u64 | 100 | 单个包的超时时间（毫秒） |
+| 参数 | 类型 | 方向 | 说明 |
+|------|------|------|------|
+| `--intercept-socket <PATH>` | 可重复 | **双向** | Unix domain socket 路径 |
+| `--intercept-tcp <HOST:PORT>` | 可重复 | **双向** | TCP 地址 |
+| `--intercept-cmd <CMD> [ARGS...]` | — | **双向** | 子进程命令 |
+| `--intercept-pre-socket <PATH>` | 可重复 | pre_route | Unix socket — 仅入口 |
+| `--intercept-pre-tcp <HOST:PORT>` | 可重复 | pre_route | TCP — 仅入口 |
+| `--intercept-pre-cmd <CMD> [ARGS...]` | — | pre_route | 子进程 — 仅入口 |
+| `--intercept-post-socket <PATH>` | 可重复 | post_route | Unix socket — 仅出口 |
+| `--intercept-post-tcp <HOST:PORT>` | 可重复 | post_route | TCP — 仅出口 |
+| `--intercept-post-cmd <CMD> [ARGS...]` | — | post_route | 子进程 — 仅出口 |
+| `--intercept-timeout-ms <MS>` | u64 | — | 单个包的超时时间（默认 100ms） |
+
+> 使用 `--intercept-pre-*` 或 `--intercept-post-*` 时，无前缀的 `--intercept-*` 被忽略。
 
 ```bash
 # 查看完整帮助

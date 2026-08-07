@@ -13,6 +13,7 @@ Python 参考处理器集合 — 演示所有拦截器后端和常见使用场�
 | [`audit_log.py`](audit_log.py) | 审计日志 — 记录所有经过的数据 | 调试、合规审计、数据分析 |
 | [`transform.py`](transform.py) | 负载转换 — 压缩/编码/加密/截断 | 带宽优化、格式转换 |
 | [`lifecycle_monitor.py`](lifecycle_monitor.py) | 生命周期监听 — 用户加入/离开/踢出/房间销毁 | 在线状态追踪、审计 |
+| [`online_tracker.py`](online_tracker.py) | 在线状态追踪 — 维护所有房间和用户的实时状态 | 在线面板、房间监控 |
 | [`chain_examples.py`](chain_examples.py) | 链式拦截示例 — 多个处理器串联 | 打印 5 个真实可运行的组合场景 |
 
 ## 快速开始
@@ -181,6 +182,31 @@ python3 lifecycle_monitor.py --tcp 127.0.0.1:9000
 | 💥 | `room_destroyed` | 房间内最后一个用户离开 |
 
 支持 text / json / csv 三种输出格式，与 `audit_log.py` 一致。
+
+---
+
+### online_tracker.py — 在线状态追踪
+
+```bash
+python3 online_tracker.py --tcp 127.0.0.1:9000
+./gateway --lifecycle-tcp 127.0.0.1:9000
+```
+
+与 `lifecycle_monitor.py` 不同，`online_tracker.py` 维护**内存中的完整状态**：
+
+```
+🟢 [00001] joined           room=ninja1   user=alice      | rooms=1 users=1
+   [ninja1] (1): alice
+🟢 [00002] joined           room=ninja1   user=bob        | rooms=1 users=2
+   [ninja1] (2): alice, bob
+🏠 [00003] room_created     room=lobby    user=-          | rooms=2 users=2
+🔴 [00004] left             room=ninja1   user=alice      | rooms=2 users=1
+💥 [00005] room_destroyed   room=ninja1   user=-          | rooms=1 users=0
+```
+
+输出格式：text（带房间成员列表）或 JSON（含完整 rooms 状态快照）。
+
+---
 
 **与数据面拦截的区别：**
 - 数据面 (`--intercept-*`)：每个数据包都会触发，同步请求-响应

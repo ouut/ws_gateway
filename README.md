@@ -115,7 +115,7 @@ Response: [4 bytes BE total_len][24 bytes header][N bytes payload]
 
 The external process receives the **complete wire-format packet** (24-byte header + payload), so it can use the same `gateway-protocol` encode/decode functions.  No handshake, no auth — pure data.
 
-### Chain & Split (composability)
+### Chain & Direction (composability)
 
 **ChainInterceptor** — multiple backends in sequence:
 
@@ -128,15 +128,19 @@ The external process receives the **complete wire-format packet** (24-byte heade
 
 Each interceptor's output feeds the next.  If any returns `None` (drop), the chain stops.
 
-**SplitInterceptor** — different backends for pre_route vs post_route:
+**Directional mode** — different backends for pre_route vs post_route:
 
-```rust
-// Programmatic API (not CLI)
-SplitInterceptor::new(
-    pre_route_backend,   // validate incoming data
-    post_route_backend,  // enrich outgoing data per user
-)
+```bash
+# pre_route: auth + validation (ingress only)
+# post_route: AI enrichment per user (egress only)
+./gateway \
+  --intercept-pre-socket /tmp/auth.sock \
+  --intercept-post-tcp 10.0.0.5:9000
 ```
+
+This wires `SplitInterceptor` internally — zero protocol change, external processors work unchanged.
+
+Directional mode ignores `--intercept-*` (no pre/post) flags.  Use one or the other, not both.
 
 ### Configuration file (TOML)
 
@@ -221,6 +225,7 @@ Ready-to-run Python processors in [`examples/interceptors/`](examples/intercepto
 | [`audit_log.py`](examples/interceptors/audit_log.py) | Text/JSON/CSV audit logging |
 | [`transform.py`](examples/interceptors/transform.py) | Payload transform (compress, XOR, base64, truncate) |
 | [`lifecycle_monitor.py`](examples/interceptors/lifecycle_monitor.py) | Room/user lifecycle event monitor |
+| [`online_tracker.py`](examples/interceptors/online_tracker.py) | Real-time room/user online state tracker |
 | [`chain_examples.py`](examples/interceptors/chain_examples.py) | 5 chain composition scenarios |
 | [`protocol.py`](examples/interceptors/protocol.py) | Shared protocol library (header encode/decode, I/O, server framework) |
 
@@ -352,10 +357,19 @@ See [protocol.md](doc/gateway-protocol/protocol.md) for full details.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--intercept-socket <PATH>` | — | Unix socket backend (repeatable → chain) |
-| `--intercept-tcp <ADDR>` | — | TCP backend (repeatable → chain) |
-| `--intercept-cmd <CMD> [ARGS]...` | — | Subprocess backend |
+| `--intercept-socket <PATH>` | — | Unix socket — both pre_route + post_route (repeatable) |
+| `--intercept-tcp <ADDR>` | — | TCP — both directions (repeatable) |
+| `--intercept-cmd <CMD> [ARGS]...` | — | Subprocess — both directions |
+| `--intercept-pre-socket <PATH>` | — | Unix socket — **pre_route only** (repeatable) |
+| `--intercept-pre-tcp <ADDR>` | — | TCP — pre_route only (repeatable) |
+| `--intercept-pre-cmd <CMD> [ARGS]...` | — | Subprocess — pre_route only |
+| `--intercept-post-socket <PATH>` | — | Unix socket — **post_route only** (repeatable) |
+| `--intercept-post-tcp <ADDR>` | — | TCP — post_route only (repeatable) |
+| `--intercept-post-cmd <CMD> [ARGS]...` | — | Subprocess — post_route only |
 | `--intercept-timeout-ms <MS>` | `100` | Per-packet timeout |
+
+> `--intercept-pre-*` + `--intercept-post-*` enable directional mode.  
+> When directional flags are present, bare `--intercept-*` flags are **ignored**.
 
 ### Control-plane lifecycle
 
@@ -378,8 +392,11 @@ See [protocol.md](doc/gateway-protocol/protocol.md) for full details.
 # Config + CLI override
 ./gateway --config gateway.toml --ws 0.0.0.0:3000
 
-# Data-plane chain
+# Data-plane shared chain (both pre_route + post_route)
 ./gateway --intercept-socket /tmp/auth.sock --intercept-tcp 10.0.0.5:9000
+
+# Data-plane directional (pre ≠ post)
+./gateway --intercept-pre-socket /tmp/auth.sock --intercept-post-tcp 10.0.0.5:9000
 
 # Data-plane + control-plane
 ./gateway \
